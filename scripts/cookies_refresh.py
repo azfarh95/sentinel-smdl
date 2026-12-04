@@ -158,7 +158,10 @@ def master_key() -> bytes:
                            encoding="utf-8"))
     raw = base64.b64decode(state["os_crypt"]["encrypted_key"])
     if raw[:5] != b"DPAPI":
-        raise SystemExit("unexpected key prefix %r" % raw[:5])
+        # Never echo the bytes: that is the wrapped key. The length is enough to
+        # tell "wrong entry" from "truncated file".
+        raise SystemExit("unexpected os_crypt key prefix (not DPAPI, %d bytes)"
+                         % len(raw))
     return unprotect(raw[5:])
 
 
@@ -185,14 +188,25 @@ def extract_all(key: bytes):
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
     db = os.path.join(COMET_USER_DATA, "Default", "Network", "Cookies")
-    tmp = os.path.join(tempfile.gettempdir(), "comet_cookies_tmp.db")
-    open(tmp, "wb").write(open(db, "rb").read())
-    con = sqlite3.connect(tmp)
-    rows = con.execute(
-        """SELECT host_key, name, encrypted_value, value, path,
-                  expires_utc, is_secure FROM cookies""").fetchall()
-    con.close()
-    os.remove(tmp)
+    # A unique temp per run: a fixed name was clobbered by a concurrent run and
+    # left behind whenever sqlite or open() failed.
+    fd, tmp = tempfile.mkstemp(prefix="comet_cookies_", suffix=".db")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            with open(db, "rb") as src:
+                f.write(src.read())
+        con = sqlite3.connect(tmp)
+        try:
+            rows = con.execute(
+                """SELECT host_key, name, encrypted_value, value, path,
+                          expires_utc, is_secure FROM cookies""").fetchall()
+        finally:
+            con.close()
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
 
     aes = AESGCM(key)
     out = {p: [] for p in PLATFORMS}
@@ -259,15 +273,41 @@ def _session_cookie(token: str) -> str:
     return body + "." + sig
 
 
+def safe_api_url() -> str:
+    """The minted session cookie and whole cookiefiles cross this URL, so plain
+    http is accepted only where the hop is the owner's own tailnet (100.64/10)
+    or loopback. Anything else must be https - an overridden SMDL_API_URL must
+    not be able to downgrade the delivery to cleartext."""
+    import ipaddress
+    import urllib.parse
+    u = urllib.parse.urlsplit(SMDL_API_URL)
+    if u.scheme == "https":
+        return SMDL_API_URL
+    if u.scheme != "http":
+        raise ValueError("SMDL_API_URL must be http or https")
+    host = (u.hostname or "").lower()
+    if host in ("localhost", "::1"):
+        return SMDL_API_URL
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        raise ValueError("refusing cleartext to a non-literal host; use https")
+    if ip.is_loopback or ip in ipaddress.ip_network("100.64.0.0/10"):
+        return SMDL_API_URL
+    raise ValueError("refusing cleartext to %s; use https" % host)
+
+
 def _api_client():
     """One short-lived client. trust_env=False on purpose: an HTTP(S)_PROXY or a
     .netrc in the environment must not be able to intercept a request that
     carries a live session cookie."""
     import httpx
+    url = safe_api_url()
     token = owner_token()
     if not token:
         return None
     return httpx.Client(
+        base_url=url,
         timeout=30,
         trust_env=False,
         headers={"Cookie": "sentinel_apk_session=" + _session_cookie(token)})
@@ -275,12 +315,12 @@ def _api_client():
 
 def api_status() -> dict | None:
     """{platform: status} straight from 260, or None if unreachable/unauthorised."""
-    c = _api_client()
-    if c is None:
-        return None
     try:
+        c = _api_client()          # inside the try: a bad token must not escape
+        if c is None:
+            return None
         with c:
-            r = c.get(SMDL_API_URL + "/api/cookies/status")
+            r = c.get("/api/cookies/status")
         if r.status_code != 200:
             return None
         return {p["platform"]: p for p in r.json().get("platforms", [])}
@@ -290,12 +330,12 @@ def api_status() -> dict | None:
 
 def api_upload(platform: str, text: str) -> str:
     """POST a cookiefile to the running smdl. Returns a short status string."""
-    c = _api_client()
-    if c is None:
-        return "no owner token"
     try:
+        c = _api_client()          # inside the try: building the client can raise
+        if c is None:
+            return "no owner token"
         with c:
-            r = c.post(SMDL_API_URL + "/api/cookies/" + platform + "/upload",
+            r = c.post("/api/cookies/" + platform + "/upload",
                        files={"file": (platform + ".txt", text.encode("utf-8"),
                                        "text/plain")})
         if r.status_code == 200:
@@ -310,12 +350,23 @@ def api_upload(platform: str, text: str) -> str:
 
 # ── writers ─────────────────────────────────────────────────────────────────
 
-def netscape_body(rows) -> list[str]:
+def live_rows(rows) -> list:
+    """Rows that can actually authenticate: a non-empty value, not expired.
+
+    Every guard AND every writer must see these, never the raw rows. `all()` over
+    raw rows was still bypassable: netscape_body drops expired rows silently, so
+    a jar whose sessionid had expired (or been blanked) passed the check and then
+    landed on disk and on 260 with no session cookie in it at all."""
     now = time.time()
+    return [r for r in rows if r[2] and (not r[4] or r[4] >= now)]
+
+
+def netscape_body(rows) -> list[str]:
+    """Only live rows are serialised. This is the second half of the guard: a
+    caller that skipped live_rows() still cannot get an empty-valued or expired
+    cookie into a file."""
     body = []
-    for host, name, value, path, expires, secure in rows:
-        if expires and expires < now:
-            continue
+    for host, name, value, path, expires, secure in live_rows(rows):
         body.append("\t".join([
             host,
             "TRUE" if host.startswith(".") else "FALSE",
@@ -329,12 +380,12 @@ def netscape_body(rows) -> list[str]:
 
 
 def essentials_ok(platform: str, rows) -> bool:
-    """Fail CLOSED: every login-only cookie must be present.
+    """Fail CLOSED: every login-only cookie must be present AND live.
 
     `any()` here would have been a hole - a logged-out Comet still holds
     csrftoken (Instagram) and ct0 (X), so a single visitor cookie would have let
     an anonymous jar overwrite a working auth file locally and on 260."""
-    have = {r[1] for r in rows}
+    have = {r[1] for r in live_rows(rows)}
     want = PLATFORMS[platform]["login"]
     return bool(want) and all(w in have for w in want)
 
@@ -350,6 +401,30 @@ def netscape_text(rows) -> str:
     return text
 
 
+def _atomic_write(path: str, data: str, encoding: str = "ascii") -> None:
+    """Write via a unique temp file in the same directory, fsync, then replace.
+
+    A fixed `path + '.tmp'` was unsafe: the watcher and a manual --push can
+    overlap, interleave into the same temp, and replace the live file with a
+    half-written one. mkstemp makes each writer's temp its own, and the finally
+    removes it if anything goes wrong."""
+    fd, tmp = tempfile.mkstemp(prefix=os.path.basename(path) + ".",
+                               suffix=".tmp", dir=os.path.dirname(path) or ".")
+    try:
+        with os.fdopen(fd, "w", encoding=encoding, newline="\n") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        tmp = None
+    finally:
+        if tmp and os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+
 def write_smdl(platform: str, rows) -> str | None:
     """Write <SMDL_COOKIES_DIR>/<platform>.txt atomically, with one .bak.
     This is the LOCAL dev copy; production delivery is api_upload()."""
@@ -361,19 +436,27 @@ def write_smdl(platform: str, rows) -> str | None:
     dest = os.path.join(SMDL_COOKIES_DIR, platform + ".txt")
     if os.path.exists(dest):
         try:
-            open(dest + ".bak", "wb").write(open(dest, "rb").read())
+            # The backup is replaced atomically too, so a crash mid-copy cannot
+            # leave a truncated .bak that the next recovery would happily restore.
+            with open(dest, "rb") as f:
+                prev = f.read().decode("ascii", "replace")
+            _atomic_write(dest + ".bak", prev)
         except OSError:
             pass
-    tmp = dest + ".tmp"
-    with open(tmp, "w", encoding="ascii", newline="\n") as f:
-        f.write(text)
-    os.replace(tmp, dest)
+    _atomic_write(dest, text)
     return dest
 
 
 def write_scrawler_import(rows) -> str:
-    with open(IMPORT_FILE, "w", encoding="ascii", newline="\n") as f:
-        f.write("\n".join(netscape_body(rows)) + "\n")
+    """SCrawler's grid-paste importer wants bare `name<TAB>value` rows and no
+    header line (verified by importing into SCrawler 2026.11.8.0). The ASCII
+    guard still applies - a non-ASCII value is what made its importer refuse a
+    whole file, so fail loudly here instead of producing that file."""
+    body = netscape_body(rows)
+    text = "\n".join(body) + "\n"
+    if not text.isascii():
+        raise ValueError("non-ASCII cookie value")
+    _atomic_write(IMPORT_FILE, text)
     return IMPORT_FILE
 
 
@@ -504,25 +587,49 @@ def capture_headers():
         raise SystemExit("Comet is running. Close it first - it must be "
                          "restarted with the debug flag.")
     import websocket
+    # The allow-list names our own origin rather than '*': this port is attached
+    # to the owner's real profile, so an origin-wide wildcard would let any page
+    # that can reach loopback drive it.
+    origin = "http://127.0.0.1:" + DEVTOOLS_PORT
     proc = subprocess.Popen([COMET_EXE,
                              "--remote-debugging-port=" + DEVTOOLS_PORT,
-                             "--remote-allow-origins=*"])
-    ws_url = None
-    for _ in range(30):
-        time.sleep(1)
+                             "--remote-allow-origins=" + origin])
+    ws = None
+    try:
+        ws_url = None
+        for _ in range(30):
+            time.sleep(1)
+            try:
+                import urllib.request
+                # Built from DEVTOOLS_PORT: a hardcoded 9333 made every port
+                # override fail to connect.
+                info = json.load(urllib.request.urlopen(
+                    origin + "/json/version", timeout=2))
+                ws_url = info["webSocketDebuggerUrl"]
+                break
+            except Exception:
+                continue
+        if not ws_url:
+            raise SystemExit("Comet did not open a DevTools port")
+        ws = websocket.create_connection(ws_url, timeout=40,
+                                         origin=origin, suppress_origin=False)
+        _read_client_hints(ws)
+    finally:
+        # Whatever happened above, the browser we started must not be left running
+        # with a DevTools port open on the real profile.
         try:
-            import urllib.request
-            info = json.load(urllib.request.urlopen(
-                "http://127.0.0.1:9333/json/version", timeout=2))
-            ws_url = info["webSocketDebuggerUrl"]
-            break
+            if ws is not None:
+                ws.close()
         except Exception:
-            continue
-    if not ws_url:
-        proc.terminate()
-        raise SystemExit("Comet did not open a DevTools port")
+            pass
+        try:
+            proc.terminate()
+            proc.wait(timeout=10)
+        except Exception:
+            pass
 
-    ws = websocket.create_connection(ws_url, timeout=40)
+
+def _read_client_hints(ws):
     seq = [0]
 
     def call(method, params=None, session=None):
@@ -543,9 +650,17 @@ def capture_headers():
                 return m
         return None
 
-    tid = wait(call("Target.createTarget", {"url": "about:blank"}))["result"]["targetId"]
-    sid = wait(call("Target.attachToTarget",
-                    {"targetId": tid, "flatten": True}))["result"]["sessionId"]
+    def result(rid, key):
+        """A timed-out wait() returns None; indexing it raised a bare TypeError
+        that skipped the cleanup path in the caller."""
+        m = wait(rid)
+        if not m or "result" not in m:
+            raise SystemExit("DevTools did not answer in time")
+        return m["result"][key]
+
+    tid = result(call("Target.createTarget", {"url": "about:blank"}), "targetId")
+    sid = result(call("Target.attachToTarget",
+                      {"targetId": tid, "flatten": True}), "sessionId")
     wait(call("Network.enable", {}, sid))
     call("Page.navigate", {"url": "https://www.instagram.com/"}, sid)
     wanted = {"sec-ch-ua", "sec-ch-ua-full-version-list", "sec-ch-ua-platform",
@@ -565,9 +680,6 @@ def capture_headers():
             if k in low and k not in found:
                 found[k] = low[k]
     call("Target.closeTarget", {"targetId": tid})
-    ws.close()
-    proc.terminate()
-    time.sleep(3)
     print("\ncaptured client hints:")
     for k in sorted(found):
         print("  %-28s %s" % (k, found[k]))
@@ -626,6 +738,9 @@ def refresh(auto: bool):
     all_rows, failures = extract_all(master_key())
     written, skipped = [], []
     for plat, rows in all_rows.items():
+        # Only live rows go any further: an expired or blank session cookie is not
+        # a session, and must not reach the guard, the local file or 260.
+        rows = live_rows(rows)
         if not rows:
             skipped.append(plat + " (no cookies)")
             continue
@@ -669,6 +784,37 @@ def refresh(auto: bool):
     return 0
 
 
+def file_has_live_login(platform: str, path: str) -> bool:
+    """Does this cookiefile carry every login cookie, non-empty and unexpired?
+
+    push_existing is reachable from --push AND from --auto (via remote_gaps), so
+    without this check it was a way around the guard in refresh(): an anonymous
+    or half-expired local file could be delivered over a working one on 260."""
+    now = time.time()
+    have = set()
+    try:
+        lines = open(path, encoding="utf-8", errors="replace").read().splitlines()
+    except OSError:
+        return False
+    for line in lines:
+        s = line.strip()
+        if not s or (s.startswith("#") and not s.startswith("#HttpOnly_")):
+            continue
+        raw = s[len("#HttpOnly_"):] if s.startswith("#HttpOnly_") else s
+        parts = raw.split("\t")
+        if len(parts) < 7 or not parts[6].strip():
+            continue
+        try:
+            expires = int(parts[4])
+        except ValueError:
+            continue
+        if expires and expires < now:
+            continue
+        have.add(parts[5])
+    want = PLATFORMS[platform]["login"]
+    return bool(want) and all(w in have for w in want)
+
+
 def push_existing() -> int:
     """Re-upload the local cookiefiles to 260 without touching Comet. Useful when
     the browser is open, after a failed delivery, or to seed a fresh deployment."""
@@ -678,10 +824,14 @@ def push_existing() -> int:
         if not os.path.exists(p):
             log("push: %s - no local file, skipped" % plat)
             continue
-        text = open(p, encoding="utf-8", errors="replace").read()
-        if "\t" not in text:
+        if "\t" not in open(p, encoding="utf-8", errors="replace").read():
             log("push: %s - local file has no cookie rows, skipped" % plat)
             continue
+        if not file_has_live_login(plat, p):
+            log("push: %s - local file has no live login cookie, "
+                "refusing to overwrite 260" % plat)
+            continue
+        text = open(p, encoding="utf-8", errors="replace").read()
         res = api_upload(plat, text)
         log("push: %-10s -> 260 %s" % (plat, res))
         if res.startswith("ok"):
@@ -745,7 +895,9 @@ def watch(interval_min: int) -> int:
         try:
             refresh(auto=True)
         except Exception as e:                      # never let the watcher die
-            log("watch: cycle error: %s: %s" % (type(e).__name__, e))
+            # Class name only. An httpx error can quote the request it failed on,
+            # and that request carries a session cookie.
+            log("watch: cycle error: %s" % type(e).__name__)
         try:
             time.sleep(interval)
         except KeyboardInterrupt:

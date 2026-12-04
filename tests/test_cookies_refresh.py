@@ -86,6 +86,111 @@ class EssentialsGuardTests(TestCase):
             self.assertFalse(cr.essentials_ok(plat, []))
 
 
+class LiveRowTests(TestCase):
+    """A right name is not a session. The value must be present and unexpired,
+    because the writer silently drops anything else."""
+
+    def test_expired_session_cookie_does_not_pass_the_guard(self):
+        expired = row("sessionid", expires=int(time.time()) - 60)
+        self.assertFalse(cr.essentials_ok("instagram",
+                                         [expired, row("ds_user_id")]))
+
+    def test_empty_valued_session_cookie_does_not_pass_the_guard(self):
+        self.assertFalse(cr.essentials_ok("instagram",
+                                         [row("sessionid", value=""),
+                                          row("ds_user_id")]))
+
+    def test_session_cookies_never_reach_the_file(self):
+        rows = [row("sessionid", expires=int(time.time()) - 60),
+                row("ds_user_id", value="")]
+        self.assertEqual(cr.netscape_text(rows), "")
+
+    def test_live_rows_keeps_only_usable_ones(self):
+        rows = [row("sessionid"), row("wd", value=""),
+                row("csrftoken", expires=int(time.time()) - 1)]
+        self.assertEqual([r[1] for r in cr.live_rows(rows)], ["sessionid"])
+
+    def test_session_cookie_without_expiry_counts_as_live(self):
+        self.assertTrue(cr.essentials_ok("instagram",
+                                         [row("sessionid", expires=0),
+                                          row("ds_user_id", expires=0)]))
+
+
+class PushValidationTests(TestCase):
+    """push_existing is reachable from --auto, so it must not be a way around
+    the refresh guard."""
+
+    def _write(self, d, platform, text):
+        p = os.path.join(d, platform + ".txt")
+        with open(p, "w", encoding="ascii", newline="\n") as f:
+            f.write(text)
+        return p
+
+    def test_anonymous_jar_is_refused(self):
+        with TemporaryDirectory() as d:
+            p = self._write(d, "instagram", cr.netscape_text([row("csrftoken")]))
+            self.assertFalse(cr.file_has_live_login("instagram", p))
+
+    def test_expired_jar_is_refused(self):
+        with TemporaryDirectory() as d:
+            p = self._write(d, "instagram", cr.netscape_text([
+                row("sessionid", expires=int(time.time()) + 60),
+                row("ds_user_id", expires=int(time.time()) + 60)]))
+            # still live while writing, then backdate the file's expiry column
+            with open(p, "w", encoding="ascii", newline="\n") as f:
+                f.write(cr.netscape_text([
+                    row("sessionid", expires=int(time.time()) - 60),
+                    row("ds_user_id", expires=int(time.time()) - 60)]))
+            self.assertFalse(cr.file_has_live_login("instagram", p))
+
+    def test_working_jar_is_accepted(self):
+        with TemporaryDirectory() as d:
+            p = self._write(d, "instagram", cr.netscape_text([
+                row("sessionid"), row("ds_user_id")]))
+            self.assertTrue(cr.file_has_live_login("instagram", p))
+
+    def test_missing_file_is_refused(self):
+        with TemporaryDirectory() as d:
+            self.assertFalse(cr.file_has_live_login(
+                "instagram", os.path.join(d, "nope.txt")))
+
+    def test_push_never_uploads_a_rejected_jar(self):
+        with TemporaryDirectory() as d, \
+                patch.object(cr, "SMDL_COOKIES_DIR", d):
+            self._write(d, "instagram", cr.netscape_text([row("csrftoken")]))
+            with patch.object(cr, "api_upload") as up:
+                cr.push_existing()
+            up.assert_not_called()
+
+
+class ApiUrlGuardTests(TestCase):
+    """The session cookie crosses this URL; cleartext is only for the owner's
+    own tailnet."""
+
+    def _check(self, url):
+        with patch.object(cr, "SMDL_API_URL", url):
+            return cr.safe_api_url()
+
+    def test_tailnet_http_is_allowed(self):
+        self.assertEqual(self._check("http://100.64.0.8:8096"),
+                         "http://100.64.0.8:8096")
+
+    def test_loopback_http_is_allowed(self):
+        self.assertIn("127.0.0.1", self._check("http://127.0.0.1:8096"))
+
+    def test_public_http_is_refused(self):
+        with self.assertRaises(ValueError):
+            self._check("http://203.0.113.9:8096")
+
+    def test_named_host_http_is_refused(self):
+        with self.assertRaises(ValueError):
+            self._check("http://smdl.example.test:8096")
+
+    def test_https_is_always_allowed(self):
+        self.assertEqual(self._check("https://smdl.example.test"),
+                         "https://smdl.example.test")
+
+
 class HostMatchTests(TestCase):
     def test_exact_and_subdomain_match(self):
         self.assertTrue(cr.host_matches("instagram.com", ("instagram.com",)))

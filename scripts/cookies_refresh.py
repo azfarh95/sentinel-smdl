@@ -1,0 +1,686 @@
+#!/usr/bin/env python3
+"""Refresh social-media cookies from Perplexity Comet for two consumers.
+
+Consumers
+---------
+  * sentinel-smdl  -> <SMDL_COOKIES_DIR>/<platform>.txt   (fully automatic)
+  * SCrawler       -> a Netscape import file in %TEMP%    (Instagram; 4 clicks)
+
+Platforms: instagram, tiktok, twitter, facebook. Each needs a minimum set of
+session cookies before we will overwrite a working file - a logged-out Comet
+must never blank your auth.
+
+Hard constraint
+---------------
+Comet holds an exclusive lock on its cookie DB while running (WinError 32/13),
+and Chromium won't accept a DevTools port on a live default profile. So
+extraction only happens when Comet is CLOSED. ``--auto`` therefore waits for a
+window instead of killing the browser.
+
+Usage
+-----
+    python cookies_refresh.py                 # refresh all platforms now
+    python cookies_refresh.py --check         # status only, never writes
+    python cookies_refresh.py --auto          # opportunist: refresh only if
+                                              #   Comet is closed AND something
+                                              #   is stale. Safe for a schedule.
+    python cookies_refresh.py --headers       # recapture browser client hints
+                                              #   (SCrawler, after a Comet update)
+
+Environment (all optional, sane defaults for the owner's box)
+--------------------------------------------------------------
+    COMET_USER_DATA          Chromium profile root to read cookies from
+    COMET_EXE                Comet binary, for --headers
+    SCRAWLER_SETTINGS        SCrawler Settings dir; absent = SCrawler skipped
+    SMDL_COOKIES_DIR         local mirror of smdl's /cookies (optional)
+    SMDL_API_URL             live smdl base URL (cookie upload target)
+    SMDL_ENV_FILE            file holding OWNER_AUTH_TOKEN for the API
+    SCR_IMPORT_FILE          where the SCrawler Netscape import goes
+    COOKIES_REFRESH_LOG      log path (default: ./logs/cookies_refresh.log)
+    COOKIES_REFRESH_TELEGRAM Telegram ping script (optional)
+
+Never prints cookie values.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import ctypes
+import hashlib
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+from ctypes import wintypes
+from datetime import datetime
+
+def _env(name: str, default: str = "") -> str:
+    """Env override with a default. Every machine-specific path is overridable
+    so this runs anywhere, not just the owner's box."""
+    return os.environ.get(name, default)
+
+
+COMET_USER_DATA = _env(
+    "COMET_USER_DATA",
+    os.path.expandvars(r"%LOCALAPPDATA%\Perplexity\Comet\User Data"))
+COMET_EXE = _env(
+    "COMET_EXE",
+    os.path.expandvars(r"%LOCALAPPDATA%\Perplexity\Comet\Application\comet.exe"))
+# SCrawler is OPTIONAL. When this directory is absent the script still refreshes
+# every cookie file; it just skips the Netscape import file and the client-hint
+# capture, which exist only to feed SCrawler.
+SCRAWLER_SETTINGS = _env("SCRAWLER_SETTINGS",
+                         r"D:\SCrawler_2026.11.8.0_x64\Settings")
+# Local mirror of smdl's /cookies (dev container only; optional).
+SMDL_COOKIES_DIR = _env("SMDL_COOKIES_DIR", r"G:\YT-DLP\cookies")
+# The REAL smdl runs on Lenovo 260 (desktop-260). This box's G: is a local disk,
+# so a local write only feeds the dev container. Production delivery is the
+# app's own cookie API, authenticated with the owner token from .env.smdl.
+# OWNER_AUTH_TOKEN is shared between boxes - verified 2026-12-04.
+SMDL_API_URL = _env("SMDL_API_URL", "http://100.64.0.8:8096").rstrip("/")
+SMDL_ENV_FILE = _env("SMDL_ENV_FILE",
+                     r"C:\Users\azfar\metamcp-local\.env.smdl")
+IMPORT_FILE = _env("SCR_IMPORT_FILE",
+                   os.path.join(tempfile.gettempdir(), "scrawler_ig_cookies.txt"))
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+LOG_PATH = _env("COOKIES_REFRESH_LOG",
+                os.path.join(_SCRIPT_DIR, "logs", "cookies_refresh.log"))
+TELEGRAM = _env("COOKIES_REFRESH_TELEGRAM",
+                r"C:\Users\azfar\.zcode\scripts\send-telegram-zdispatch.ps1")
+
+# Refresh when a file is older than this, or its soonest cookie expires within
+# EXPIRY_HORIZON_DAYS.
+MAX_AGE_DAYS = 7
+EXPIRY_HORIZON_DAYS = 3
+
+PLATFORMS = {
+    "instagram": {
+        "hosts": ("instagram.com",),
+        # sessionid + csrftoken is the pair that actually authenticates; ds_user_id
+        # proves the session is a resolved account, not a bare visitor cookie jar.
+        "essential": ("sessionid", "csrftoken", "ds_user_id"),
+    },
+    "tiktok": {
+        "hosts": ("tiktok.com",),
+        "essential": ("sessionid", "sid_tt"),
+    },
+    "twitter": {
+        "hosts": ("x.com", "twitter.com"),
+        # auth_token is the session; ct0 is the CSRF token X requires on writes
+        # and increasingly on reads.
+        "essential": ("auth_token", "ct0"),
+    },
+    "facebook": {
+        "hosts": ("facebook.com", "fb.com"),
+        "essential": ("c_user", "xs"),
+    },
+}
+
+
+# ── DPAPI / cookie store ────────────────────────────────────────────────────
+
+class DATA_BLOB(ctypes.Structure):
+    _fields_ = [("cbData", wintypes.DWORD),
+                ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+
+def unprotect(data: bytes) -> bytes:
+    buf = ctypes.create_string_buffer(data, len(data))
+    blob_in = DATA_BLOB(len(data), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
+    blob_out = DATA_BLOB()
+    if not ctypes.windll.crypt32.CryptUnprotectData(
+            ctypes.byref(blob_in), None, None, None, None, 0,
+            ctypes.byref(blob_out)):
+        raise OSError("DPAPI unwrap failed")
+    out = ctypes.string_at(blob_out.pbData, blob_out.cbData)
+    ctypes.windll.kernel32.LocalFree(blob_out.pbData)
+    return out
+
+
+def master_key() -> bytes:
+    state = json.load(open(os.path.join(COMET_USER_DATA, "Local State"),
+                           encoding="utf-8"))
+    raw = base64.b64decode(state["os_crypt"]["encrypted_key"])
+    if raw[:5] != b"DPAPI":
+        raise SystemExit("unexpected key prefix %r" % raw[:5])
+    return unprotect(raw[5:])
+
+
+def comet_running() -> bool:
+    try:
+        out = subprocess.run(["tasklist"], capture_output=True, text=True,
+                             encoding="utf-8", errors="replace").stdout
+        return "comet.exe" in out.lower()
+    except Exception:
+        return False
+
+
+def host_matches(host: str, domains) -> bool:
+    h = host.lstrip(".").lower()
+    return any(h == d or h.endswith("." + d) for d in domains)
+
+
+def extract_all(key: bytes):
+    """Return {platform: [(host,name,value,path,expires,secure), ...]}."""
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    db = os.path.join(COMET_USER_DATA, "Default", "Network", "Cookies")
+    tmp = os.path.join(tempfile.gettempdir(), "comet_cookies_tmp.db")
+    open(tmp, "wb").write(open(db, "rb").read())
+    con = sqlite3.connect(tmp)
+    rows = con.execute(
+        """SELECT host_key, name, encrypted_value, value, path,
+                  expires_utc, is_secure FROM cookies""").fetchall()
+    con.close()
+    os.remove(tmp)
+
+    aes = AESGCM(key)
+    out = {p: [] for p in PLATFORMS}
+    failures = []
+    for host, name, ev, val, path, exp, secure in rows:
+        plat = next((p for p, spec in PLATFORMS.items()
+                     if host_matches(host, spec["hosts"])), None)
+        if not plat:
+            continue
+        plain = b""
+        if ev:
+            if ev[:3] in (b"v10", b"v11"):
+                body = ev[3:]
+                nonce, cipher, tag = body[:12], body[12:-16], body[-16:]
+                plain = None
+                for aad in (host.encode(), None):
+                    try:
+                        plain = aes.decrypt(nonce, cipher + tag, aad)
+                        break
+                    except Exception:
+                        continue
+                if plain is None:
+                    failures.append(f"{plat}/{name}")
+                    continue
+            elif ev[:3] == b"v20":
+                failures.append(f"{plat}/{name} (app-bound)")
+                continue
+            else:
+                plain = ev
+        # Chrome >= 24 prepends SHA256(host_key) — must strip or the value is junk.
+        if plain[:32] == hashlib.sha256(host.encode()).digest():
+            plain = plain[32:]
+        value = plain.decode("utf-8", "replace") if plain else (val or "")
+        if any(ord(c) < 32 or ord(c) > 126 for c in value):
+            failures.append(f"{plat}/{name} (non-ASCII)")
+            continue
+        expires = int(exp / 1_000_000 - 11644473600) if exp else 0
+        out[plat].append((host, name, value, path or "/", expires, secure))
+    return out, failures
+
+
+# ── smdl API delivery (Lenovo 260) ─────────────────────────────────────────
+
+def owner_token() -> str | None:
+    """OWNER_AUTH_TOKEN from the smdl env file. Never printed or logged."""
+    try:
+        for line in open(SMDL_ENV_FILE, encoding="utf-8", errors="replace"):
+            s = line.strip()
+            if s.startswith("OWNER_AUTH_TOKEN="):
+                return s.split("=", 1)[1].strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return None
+
+
+def _session_cookie(token: str) -> str:
+    """v1 session cookie: HMAC-SHA256(token, "<ts>.<nonce>") per app/auth_v2.py."""
+    import hashlib
+    import hmac as _hmac
+    import secrets as _secrets
+    ts = str(int(time.time()))
+    body = "%s.%s" % (ts, _secrets.token_urlsafe(16))
+    sig = _hmac.new(token.encode(), body.encode(), hashlib.sha256).hexdigest()
+    return body + "." + sig
+
+
+def _api_client():
+    import httpx
+    token = owner_token()
+    if not token:
+        return None
+    return httpx.Client(
+        timeout=30,
+        headers={"Cookie": "sentinel_apk_session=" + _session_cookie(token)})
+
+
+def api_status() -> dict | None:
+    """{platform: status} straight from 260, or None if unreachable/unauthorised."""
+    try:
+        c = _api_client()
+        if c is None:
+            return None
+        r = c.get(SMDL_API_URL + "/api/cookies/status")
+        if r.status_code != 200:
+            return None
+        return {p["platform"]: p for p in r.json().get("platforms", [])}
+    except Exception:
+        return None
+
+
+def api_upload(platform: str, text: str) -> str:
+    """POST a cookiefile to the running smdl. Returns a short status string."""
+    try:
+        c = _api_client()
+        if c is None:
+            return "no owner token"
+        r = c.post(SMDL_API_URL + "/api/cookies/" + platform + "/upload",
+                   files={"file": (platform + ".txt", text.encode("utf-8"),
+                                   "text/plain")})
+        if r.status_code == 200:
+            st = (r.json() or {}).get("status") or {}
+            return "ok %s cookies" % (st.get("count") or "?")
+        return "HTTP %d" % r.status_code
+    except Exception as e:
+        return "%s: %s" % (type(e).__name__, str(e)[:60])
+
+
+# ── writers ─────────────────────────────────────────────────────────────────
+
+def netscape_body(rows) -> list[str]:
+    now = time.time()
+    body = []
+    for host, name, value, path, expires, secure in rows:
+        if expires and expires < now:
+            continue
+        body.append("\t".join([
+            host,
+            "TRUE" if host.startswith(".") else "FALSE",
+            path,
+            "TRUE" if secure else "FALSE",
+            str(expires),
+            name,
+            value,
+        ]))
+    return body
+
+
+def essentials_ok(platform: str, rows) -> bool:
+    have = {r[1] for r in rows}
+    want = PLATFORMS[platform]["essential"]
+    return any(w in have for w in want)
+
+
+def netscape_text(rows) -> str:
+    """Full cookiefile body with the header line smdl/yt-dlp require."""
+    body = netscape_body(rows)
+    if not body:
+        return ""
+    text = "# Netscape HTTP Cookie File\n" + "\n".join(body) + "\n"
+    if not text.isascii():
+        raise ValueError("non-ASCII cookie value")
+    return text
+
+
+def write_smdl(platform: str, rows) -> str | None:
+    """Write <SMDL_COOKIES_DIR>/<platform>.txt atomically, with one .bak.
+    This is the LOCAL dev copy; production delivery is api_upload()."""
+    if not os.path.isdir(SMDL_COOKIES_DIR):
+        return None
+    text = netscape_text(rows)
+    if not text:
+        return None
+    dest = os.path.join(SMDL_COOKIES_DIR, platform + ".txt")
+    if os.path.exists(dest):
+        try:
+            open(dest + ".bak", "wb").write(open(dest, "rb").read())
+        except OSError:
+            pass
+    tmp = dest + ".tmp"
+    with open(tmp, "w", encoding="ascii", newline="\n") as f:
+        f.write(text)
+    os.replace(tmp, dest)
+    return dest
+
+
+def write_scrawler_import(rows) -> str:
+    with open(IMPORT_FILE, "w", encoding="ascii", newline="\n") as f:
+        f.write("\n".join(netscape_body(rows)) + "\n")
+    return IMPORT_FILE
+
+
+# ── status ──────────────────────────────────────────────────────────────────
+
+def parse_file(path, only=None):
+    """(count, soonest_expiry, mtime) for a cookiefile.
+
+    `only` restricts the expiry calculation to those cookie names. That matters:
+    Instagram's `wd` (viewport width) expires within days and would otherwise
+    make a perfectly healthy session look stale on every cycle."""
+    if not os.path.exists(path):
+        return 0, None, None
+    count, expiries = 0, []
+    for line in open(path, encoding="utf-8", errors="replace").read().splitlines():
+        s = line.strip()
+        if not s or (s.startswith("#") and not s.startswith("#HttpOnly_")):
+            continue
+        raw = s[len("#HttpOnly_"):] if s.startswith("#HttpOnly_") else s
+        parts = raw.split("\t")
+        if len(parts) < 7:
+            continue
+        count += 1
+        if only is not None and parts[5] not in only:
+            continue
+        try:
+            e = int(parts[4])
+            if e > 0:
+                expiries.append(e)
+        except ValueError:
+            pass
+    return count, (min(expiries) if expiries else None), os.path.getmtime(path)
+
+
+def staleness():
+    """Return {platform: reason} for platforms needing a refresh. Expiry is judged
+    on session cookies only, not on short-lived cosmetic ones."""
+    now = time.time()
+    stale = {}
+    for plat in PLATFORMS:
+        p = os.path.join(SMDL_COOKIES_DIR, plat + ".txt")
+        count, soonest, mtime = parse_file(p, PLATFORMS[plat]["essential"])
+        if not count:
+            stale[plat] = "missing"
+            continue
+        age_days = (now - mtime) / 86400
+        if age_days > MAX_AGE_DAYS:
+            stale[plat] = "%.1f days old" % age_days
+        elif soonest and (soonest - now) / 86400 < EXPIRY_HORIZON_DAYS:
+            stale[plat] = "auth expires in %.1f days" % ((soonest - now) / 86400)
+    return stale
+
+
+def show_check():
+    print("smdl (260) via %s" % SMDL_API_URL)
+    remote = api_status()
+    if remote is None:
+        print("  UNREACHABLE or auth rejected")
+    else:
+        for plat in PLATFORMS:
+            st = remote.get(plat) or {}
+            if not st.get("present"):
+                print("  %-10s ABSENT on 260" % plat)
+            else:
+                print("  %-10s %2s cookies | %.1fd old | expires in %s d"
+                      % (plat, st.get("count"), st.get("age_days") or 0,
+                         st.get("expires_in_days")))
+    print("\nlocal copy (%s)" % SMDL_COOKIES_DIR)
+    now = time.time()
+    for plat in PLATFORMS:
+        p = os.path.join(SMDL_COOKIES_DIR, plat + ".txt")
+        count, soonest, mtime = parse_file(p, PLATFORMS[plat]["essential"])
+        if not count:
+            print("  %-10s MISSING" % plat)
+            continue
+        age = (now - mtime) / 86400
+        exp = ("%.0fd left" % ((soonest - now) / 86400)) if soonest else "session"
+        print("  %-10s %2d cookies | %5.1fd old | auth %s" % (plat, count, age, exp))
+    dat = os.path.join(SCRAWLER_SETTINGS, "Responser_Instagram_Cookies.dat")
+    if os.path.exists(dat):
+        print("  %-10s scrawler store %.1f days old"
+              % ("scrawler", (now - os.path.getmtime(dat)) / 3600 / 24))
+    print("\nstale locally: %s"
+          % (", ".join("%s (%s)" % kv for kv in staleness().items()) or "nothing"))
+
+
+# ── logging / notify ────────────────────────────────────────────────────────
+
+def log(msg: str):
+    """Append a timestamped line. Consecutive identical messages collapse, so a
+    resident watcher waiting on a closed browser doesn't write 48 lines a day."""
+    os.makedirs(os.path.dirname(LOG_PATH), exist_ok=True)
+    last = ""
+    try:
+        with open(LOG_PATH, "r", encoding="ascii", errors="replace") as f:
+            lines = f.read().splitlines()
+            if lines:
+                last = lines[-1].split(" ", 2)[-1]
+    except OSError:
+        pass
+    if last == msg:
+        return
+    line = "%s %s\n" % (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), msg)
+    with open(LOG_PATH, "a", encoding="ascii", errors="replace") as f:
+        f.write(line)
+    print(line, end="")
+
+
+def notify_telegram(text: str):
+    """ASCII-only, fail-open. Never blocks the refresh."""
+    try:
+        if os.path.exists(TELEGRAM):
+            subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                            "-File", TELEGRAM, "-Text", text],
+                           capture_output=True, timeout=30)
+    except Exception:
+        pass
+
+
+# ── client-hint capture (SCrawler) ──────────────────────────────────────────
+
+def capture_headers():
+    if comet_running():
+        raise SystemExit("Comet is running. Close it first - it must be "
+                         "restarted with the debug flag.")
+    import websocket
+    proc = subprocess.Popen([COMET_EXE, "--remote-debugging-port=9333",
+                             "--remote-allow-origins=*"])
+    ws_url = None
+    for _ in range(30):
+        time.sleep(1)
+        try:
+            import urllib.request
+            info = json.load(urllib.request.urlopen(
+                "http://127.0.0.1:9333/json/version", timeout=2))
+            ws_url = info["webSocketDebuggerUrl"]
+            break
+        except Exception:
+            continue
+    if not ws_url:
+        proc.terminate()
+        raise SystemExit("Comet did not open a DevTools port")
+
+    ws = websocket.create_connection(ws_url, timeout=40)
+    seq = [0]
+
+    def call(method, params=None, session=None):
+        seq[0] += 1
+        msg = {"id": seq[0], "method": method}
+        if params:
+            msg["params"] = params
+        if session:
+            msg["sessionId"] = session
+        ws.send(json.dumps(msg))
+        return seq[0]
+
+    def wait(rid, timeout=30):
+        end = time.time() + timeout
+        while time.time() < end:
+            m = json.loads(ws.recv())
+            if m.get("id") == rid:
+                return m
+        return None
+
+    tid = wait(call("Target.createTarget", {"url": "about:blank"}))["result"]["targetId"]
+    sid = wait(call("Target.attachToTarget",
+                    {"targetId": tid, "flatten": True}))["result"]["sessionId"]
+    wait(call("Network.enable", {}, sid))
+    call("Page.navigate", {"url": "https://www.instagram.com/"}, sid)
+    wanted = {"sec-ch-ua", "sec-ch-ua-full-version-list", "sec-ch-ua-platform",
+              "sec-ch-ua-platform-version", "user-agent", "x-ig-app-id", "x-asbd-id"}
+    found = {}
+    end = time.time() + 30
+    while time.time() < end and len(found) < len(wanted):
+        ws.settimeout(5)
+        try:
+            m = json.loads(ws.recv())
+        except Exception:
+            continue
+        if m.get("method") != "Network.requestWillBeSent":
+            continue
+        low = {k.lower(): v for k, v in m["params"]["request"]["headers"].items()}
+        for k in wanted:
+            if k in low and k not in found:
+                found[k] = low[k]
+    call("Target.closeTarget", {"targetId": tid})
+    ws.close()
+    proc.terminate()
+    time.sleep(3)
+    print("\ncaptured client hints:")
+    for k in sorted(found):
+        print("  %-28s %s" % (k, found[k]))
+    print("\nComet was closed. Reopen it normally; reopen SCrawler's Instagram "
+          "panel and click OK to push these into the per-site headers.")
+
+
+# ── modes ───────────────────────────────────────────────────────────────────
+
+def refresh(auto: bool):
+    if auto:
+        stale = staleness()
+        if not stale:
+            log("auto: nothing stale (all files fresh) - skipped")
+            return 0
+    if comet_running():
+        msg = "auto: Comet is open, cannot read its cookie DB - waiting for a window"
+        if auto:
+            log(msg)
+            return 0
+        raise SystemExit("Comet is running and holds an exclusive lock on its "
+                         "cookie DB.\nClose Comet completely, then run again.")
+
+    all_rows, failures = extract_all(master_key())
+    written, skipped = [], []
+    for plat, rows in all_rows.items():
+        if not rows:
+            skipped.append(plat + " (no cookies)")
+            continue
+        if not essentials_ok(plat, rows):
+            # a logged-out Comet must not blank a working auth file
+            skipped.append(plat + " (missing session cookie)")
+            continue
+        text = netscape_text(rows)
+        if not text:
+            skipped.append(plat + " (all cookies expired)")
+            continue
+        # two destinations: the local dev copy, and the real smdl on 260
+        local = "local" if write_smdl(plat, rows) else "no-local"
+        remote = api_upload(plat, text)
+        written.append("%s(%s,%s)" % (plat, len(rows) - 0, remote))
+        log("  %-10s %2d cookies -> %s | 260: %s" % (plat, len(rows), local, remote))
+
+    ig = all_rows.get("instagram") or []
+    if ig and essentials_ok("instagram", ig) and os.path.isdir(SCRAWLER_SETTINGS):
+        write_scrawler_import(ig)
+
+    summary = "refreshed %s | skipped %s" % (
+        ", ".join(written) or "nothing", ", ".join(skipped) or "none")
+    log(("auto: " if auto else "") + summary)
+    if failures:
+        log("auto: failed to decrypt: " + ", ".join(failures[:10]))
+
+    if auto:
+        if not os.path.isdir(SCRAWLER_SETTINGS):
+            return 0
+        dat = os.path.join(SCRAWLER_SETTINGS, "Responser_Instagram_Cookies.dat")
+        # Only nudge about SCrawler if Instagram was actually refreshed this cycle
+        # - a tiktok-only refresh leaves no new import file worth acting on.
+        if "instagram" in " ".join(written) and os.path.exists(dat):
+            age = (time.time() - os.path.getmtime(dat)) / 86400
+            if age > MAX_AGE_DAYS:
+                notify_telegram(
+                    "[cookies] smdl refreshed (%s). SCrawler IG store is %.0f days "
+                    "old - import %s when convenient." % (", ".join(written), age,
+                                                          IMPORT_FILE))
+    return 0
+
+
+def push_existing() -> int:
+    """Re-upload the local cookiefiles to 260 without touching Comet. Useful when
+    the browser is open, after a failed delivery, or to seed a fresh deployment."""
+    pushed = 0
+    for plat in PLATFORMS:
+        p = os.path.join(SMDL_COOKIES_DIR, plat + ".txt")
+        if not os.path.exists(p):
+            log("push: %s - no local file, skipped" % plat)
+            continue
+        text = open(p, encoding="utf-8", errors="replace").read()
+        if "\t" not in text:
+            log("push: %s - local file has no cookie rows, skipped" % plat)
+            continue
+        res = api_upload(plat, text)
+        log("push: %-10s -> 260 %s" % (plat, res))
+        if res.startswith("ok"):
+            pushed += 1
+    log("push: %d platform(s) delivered to %s" % (pushed, SMDL_API_URL))
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--check", action="store_true", help="status only, never writes")
+    ap.add_argument("--auto", action="store_true",
+                    help="refresh only if Comet is closed AND something is stale")
+    ap.add_argument("--watch", action="store_true",
+                    help="stay resident and run --auto on a timer (no admin needed)")
+    ap.add_argument("--interval", type=int, default=30,
+                    help="minutes between --watch cycles (default 30)")
+    ap.add_argument("--headers", action="store_true",
+                    help="recapture SCrawler client hints (after a Comet update)")
+    ap.add_argument("--push", action="store_true",
+                    help="re-upload existing local cookie files to smdl (no Comet)")
+    args = ap.parse_args()
+
+    if args.headers:
+        capture_headers()
+        return 0
+    if args.push:
+        return push_existing()
+    if args.check:
+        show_check()
+        return 0
+    if args.watch:
+        return watch(args.interval)
+    return refresh(args.auto)
+
+
+def single_instance(name="Global\\CookiesRefreshWatch") -> bool:
+    """True if we're the only watcher. A named mutex outlives the process, so a
+    crashed instance can't leave a stale lock that blocks restarts."""
+    kernel32 = ctypes.windll.kernel32
+    handle = kernel32.CreateMutexW(None, False, name)
+    if not handle:
+        return True
+    return kernel32.GetLastError() != 183  # ERROR_ALREADY_EXISTS
+
+
+def watch(interval_min: int) -> int:
+    if not single_instance():
+        log("watch: another instance is already running - exiting")
+        return 0
+    log("watch: started, checking every %d min (ctrl-c or logoff to stop)"
+        % interval_min)
+    interval = max(5, interval_min) * 60
+    while True:
+        try:
+            refresh(auto=True)
+        except Exception as e:                      # never let the watcher die
+            log("watch: cycle error: %s: %s" % (type(e).__name__, e))
+        try:
+            time.sleep(interval)
+        except KeyboardInterrupt:
+            log("watch: stopped by user")
+            return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

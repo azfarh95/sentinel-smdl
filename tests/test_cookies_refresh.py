@@ -13,8 +13,8 @@ from __future__ import annotations
 import hashlib
 import hmac
 import importlib.util
+import io
 import os
-import re
 import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -25,6 +25,9 @@ _SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "cookies_refresh.py"
 _spec = importlib.util.spec_from_file_location("cookies_refresh_under_test", _SCRIPT)
 cr = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(cr)
+# Captured before setUpModule patches it away, so one test can still exercise
+# the real function.
+_REAL_API_UPLOAD = cr.api_upload
 
 FUTURE = int(time.time()) + 90 * 86400
 
@@ -41,6 +44,14 @@ def setUpModule():
                       ("IMPORT_FILE", "scrawler-import.txt"),
                       ("LOG_PATH", "cookies_refresh.log")):
         p = patch.object(cr, attr, os.path.join(_TMP.name, sub))
+        p.start()
+        _GUARDS.append(p)
+    # No test may reach the network, or read the real owner token, even by
+    # accident - "no network" has to be enforced, not asserted in a comment.
+    for attr, value in (("api_status", lambda: None),
+                        ("api_upload", lambda *a, **k: "test"),
+                        ("owner_token", lambda: None)):
+        p = patch.object(cr, attr, value)
         p.start()
         _GUARDS.append(p)
 
@@ -77,9 +88,17 @@ class EssentialsGuardTests(TestCase):
                                          [row("auth_token", host=".x.com")]))
 
     def test_facebook_needs_both_c_user_and_xs(self):
-        self.assertFalse(cr.essentials_ok("facebook", [row("c_user")]))
+        fb = ".facebook.com"
+        self.assertFalse(cr.essentials_ok("facebook", [row("c_user", host=fb)]))
         self.assertTrue(cr.essentials_ok("facebook",
-                                         [row("c_user"), row("xs")]))
+                                         [row("c_user", host=fb),
+                                          row("xs", host=fb)]))
+
+    def test_a_login_cookie_on_the_wrong_host_does_not_count(self):
+        # A row named sessionid set by an unrelated domain is not a session.
+        self.assertFalse(cr.essentials_ok("instagram", [
+            row("sessionid", host=".evil.test"),
+            row("ds_user_id", host=".evil.test")]))
 
     def test_empty_rows_never_pass(self):
         for plat in cr.PLATFORMS:
@@ -114,6 +133,122 @@ class LiveRowTests(TestCase):
         self.assertTrue(cr.essentials_ok("instagram",
                                          [row("sessionid", expires=0),
                                           row("ds_user_id", expires=0)]))
+
+
+class RefreshGuardTests(TestCase):
+    """The end-to-end promise: a jar that fails the login check is never written
+    and never uploaded, on either destination."""
+
+    def _refresh_with(self, rows):
+        up = []
+        with patch.object(cr, "extract_all", return_value=(rows, [])), \
+                patch.object(cr, "api_upload",
+                             side_effect=lambda p, t: up.append(p) or "ok"), \
+                patch.object(cr, "comet_running", return_value=False), \
+                patch.object(cr, "write_smdl") as ws:
+            cr.refresh(auto=False)
+        return up, ws
+
+    def test_anonymous_jar_is_never_uploaded_or_written(self):
+        up, ws = self._refresh_with(
+            {"instagram": [row("csrftoken")]})           # logged-out Comet
+        self.assertEqual(up, [])
+        ws.assert_not_called()
+
+    def test_expired_jar_is_never_uploaded_or_written(self):
+        up, ws = self._refresh_with({"instagram": [
+            row("sessionid", expires=int(time.time()) - 60),
+            row("ds_user_id", expires=int(time.time()) - 60)]})
+        self.assertEqual(up, [])
+        ws.assert_not_called()
+
+    def test_live_jar_is_uploaded(self):
+        up, ws = self._refresh_with({"instagram": [row("sessionid"),
+                                                   row("ds_user_id")]})
+        self.assertEqual(up, ["instagram"])
+        ws.assert_called_once()
+
+    def test_wrong_host_does_not_satisfy_the_guard(self):
+        up, ws = self._refresh_with({"instagram": [
+            row("sessionid", host=".evil.test"),
+            row("ds_user_id", host=".evil.test")]})
+        self.assertEqual(up, [])
+        ws.assert_not_called()
+
+
+class ExtractAllTests(TestCase):
+    """extract_all on synthetic rows: the hash-prefix strip, the AAD fallback and
+    the v20 skip are where a wrong value silently reaches a cookie file."""
+
+    def _run(self, cookies, host=".instagram.com", key=b"\x00" * 32):
+        import sqlite3
+        with TemporaryDirectory() as d:
+            # extract_all reads <COMET_USER_DATA>/Default/Network/Cookies.
+            os.makedirs(os.path.join(d, "Default", "Network"))
+            db = os.path.join(d, "Default", "Network", "Cookies")
+            con = sqlite3.connect(db)
+            con.execute("""CREATE TABLE cookies (host_key TEXT, name TEXT,
+                           encrypted_value BLOB, value TEXT, path TEXT,
+                           expires_utc INTEGER, is_secure INTEGER)""")
+            for name, ev, val in cookies:
+                con.execute("INSERT INTO cookies VALUES (?,?,?,?,?,?,?)",
+                            (host, name, ev, val, "/", 0, 1))
+            con.commit()
+            con.close()
+            with patch.object(cr, "COMET_USER_DATA", d):
+                return cr.extract_all(key)
+
+    def test_plaintext_value_column_is_used_when_there_is_no_ciphertext(self):
+        rows, failures = self._run([("csrftoken", None, "plain-value")])
+        self.assertEqual(rows["instagram"][0][2], "plain-value")
+        self.assertEqual(failures, [])
+
+    def _seal(self, plain, host, key, aad=True):
+        """A v10 blob the way Chromium writes it: nonce | ciphertext+tag."""
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        nonce = bytes(range(12))
+        ct = AESGCM(key).encrypt(nonce, plain, host.encode() if aad else None)
+        return b"v10" + nonce + ct
+
+    def test_sha256_host_prefix_is_stripped_from_a_decrypted_value(self):
+        # Chrome >= 24 prepends SHA256(host_key); leaving it on yields a value
+        # that is 32 bytes too long and full of control characters.
+        key = b"k" * 32
+        host = ".instagram.com"
+        blob = self._seal(hashlib.sha256(host.encode()).digest() + b"real-value",
+                          host, key)
+        rows, failures = self._run([("sessionid", blob, None)], host=host, key=key)
+        self.assertEqual(rows["instagram"][0][2], "real-value")
+        self.assertEqual(failures, [])
+
+    def test_decrypts_when_the_aad_is_not_the_host(self):
+        # The store is not consistent about the AAD; the code falls back to None.
+        key = b"k" * 32
+        host = ".instagram.com"
+        blob = self._seal(b"aad-less-value", host, key, aad=False)
+        rows, _ = self._run([("sessionid", blob, None)], host=host, key=key)
+        self.assertEqual(rows["instagram"][0][2], "aad-less-value")
+
+    def test_undecryptable_value_is_reported_not_passed_through(self):
+        key = b"k" * 32
+        blob = b"v10" + bytes(range(12)) + b"\x00" * 32
+        rows, failures = self._run([("sessionid", blob, None)], key=key)
+        self.assertEqual(rows["instagram"], [])
+        self.assertTrue(failures)
+
+    def test_v20_app_bound_cookie_is_reported_not_written(self):
+        rows, failures = self._run([("sessionid", b"v20" + b"x" * 40, None)])
+        self.assertEqual(rows["instagram"], [])
+        self.assertTrue(any("app-bound" in f for f in failures))
+
+    def test_non_ascii_value_is_reported_not_written(self):
+        rows, failures = self._run([("sessionid", None, "caf\u00e9")])
+        self.assertEqual(rows["instagram"], [])
+        self.assertTrue(any("non-ASCII" in f for f in failures))
+
+    def test_unrelated_host_is_ignored(self):
+        rows, _ = self._run([("sessionid", None, "v")], host=".example.com")
+        self.assertEqual(rows["instagram"], [])
 
 
 class PushValidationTests(TestCase):
@@ -345,6 +480,52 @@ class RemoteGapTests(TestCase):
 
 
 class SecretHygieneTests(TestCase):
-    def test_module_source_never_prints_cookie_values(self):
-        src = _SCRIPT.read_text(encoding="utf-8")
-        self.assertIsNone(re.search(r"print\([^)]*\bvalue\b", src))
+    """Prove by effect, not by regex: run the real paths with a marker value and
+    assert the marker appears nowhere it could be read - stdout, the log, or an
+    exception message. A source regex cannot catch `log("...%s" % value)`."""
+
+    MARKER = "MARKER-3f9c1d-SHOULD-NEVER-APPEAR"
+
+    def _captured(self, fn):
+        """Run fn with stdout captured, then return stdout + the log file."""
+        out = io.StringIO()
+        with patch("sys.stdout", out), patch.object(cr, "comet_running",
+                                                   return_value=False):
+            fn()
+        try:
+            log_text = open(cr.LOG_PATH, encoding="ascii", errors="replace").read()
+        except OSError:
+            log_text = ""
+        return out.getvalue() + log_text
+
+    def test_refresh_path_never_emits_a_cookie_value(self):
+        rows = {"instagram": [row("sessionid", value=self.MARKER),
+                              row("ds_user_id", value=self.MARKER)]}
+        with patch.object(cr, "extract_all", return_value=(rows, [])):
+            seen = self._captured(lambda: cr.refresh(auto=False))
+        self.assertNotIn(self.MARKER, seen)
+        # Sanity: the path did run, so an empty capture is not the reason it passed.
+        self.assertIn("instagram", seen)
+
+    def test_failed_upload_returns_only_the_exception_class(self):
+        # An httpx error can quote the request, which carries the session cookie.
+        class Boom(Exception):
+            pass
+
+        class Client:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def post(self, *a, **k):
+                raise Boom("sentinel_apk_session=" + self_marker)
+
+        self_marker = self.MARKER
+        # Call the REAL api_upload (the module guard stubs cr.api_upload) with a
+        # client whose post() raises an error quoting the session cookie.
+        with patch.object(cr, "_api_client", return_value=Client()):
+            result = _REAL_API_UPLOAD("instagram", "x")
+        self.assertEqual(result, "Boom")
+        self.assertNotIn(self.MARKER, result)

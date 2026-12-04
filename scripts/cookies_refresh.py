@@ -101,26 +101,34 @@ DEVTOOLS_PORT = _env("COMET_DEVTOOLS_PORT", "9333")
 MAX_AGE_DAYS = 7
 EXPIRY_HORIZON_DAYS = 3
 
+# `login` = cookies that exist ONLY on an authenticated session, and ALL of them
+# must be present before a file is overwritten. A name that an anonymous visitor
+# also receives (csrftoken, ct0) proves nothing about being logged in and is
+# listed under `csrf` instead - that is the whole point of the two fields.
 PLATFORMS = {
     "instagram": {
         "hosts": ("instagram.com",),
-        # sessionid + csrftoken is the pair that actually authenticates; ds_user_id
-        # proves the session is a resolved account, not a bare visitor cookie jar.
-        "essential": ("sessionid", "csrftoken", "ds_user_id"),
+        # Both exist only on a resolved session. csrftoken is handed to anonymous
+        # visitors, so it is NOT a login test (it is `csrf`, below).
+        "login": ("sessionid", "ds_user_id"),
+        "csrf": "csrftoken",
     },
     "tiktok": {
         "hosts": ("tiktok.com",),
-        "essential": ("sessionid", "sid_tt"),
+        "login": ("sessionid", "sid_tt"),
+        "csrf": None,
     },
     "twitter": {
         "hosts": ("x.com", "twitter.com"),
-        # auth_token is the session; ct0 is the CSRF token X requires on writes
-        # and increasingly on reads.
-        "essential": ("auth_token", "ct0"),
+        # auth_token is the session. ct0 is issued to logged-out visitors too, so
+        # it proves nothing on its own; it is `csrf`, not `login`.
+        "login": ("auth_token",),
+        "csrf": "ct0",
     },
     "facebook": {
         "hosts": ("facebook.com", "fb.com"),
-        "essential": ("c_user", "xs"),
+        "login": ("c_user", "xs"),
+        "csrf": None,
     },
 }
 
@@ -155,12 +163,16 @@ def master_key() -> bytes:
 
 
 def comet_running() -> bool:
+    """Fail CLOSED: if we cannot tell, assume it is running. Reading the DB while
+    Comet holds it raises anyway, so the cost of a wrong True is one skipped
+    cycle; the cost of a wrong False would be a failed extraction every time."""
     try:
         out = subprocess.run(["tasklist"], capture_output=True, text=True,
-                             encoding="utf-8", errors="replace").stdout
+                             encoding="utf-8", errors="replace",
+                             timeout=20).stdout
         return "comet.exe" in out.lower()
     except Exception:
-        return False
+        return True
 
 
 def host_matches(host: str, domains) -> bool:
@@ -248,22 +260,27 @@ def _session_cookie(token: str) -> str:
 
 
 def _api_client():
+    """One short-lived client. trust_env=False on purpose: an HTTP(S)_PROXY or a
+    .netrc in the environment must not be able to intercept a request that
+    carries a live session cookie."""
     import httpx
     token = owner_token()
     if not token:
         return None
     return httpx.Client(
         timeout=30,
+        trust_env=False,
         headers={"Cookie": "sentinel_apk_session=" + _session_cookie(token)})
 
 
 def api_status() -> dict | None:
     """{platform: status} straight from 260, or None if unreachable/unauthorised."""
+    c = _api_client()
+    if c is None:
+        return None
     try:
-        c = _api_client()
-        if c is None:
-            return None
-        r = c.get(SMDL_API_URL + "/api/cookies/status")
+        with c:
+            r = c.get(SMDL_API_URL + "/api/cookies/status")
         if r.status_code != 200:
             return None
         return {p["platform"]: p for p in r.json().get("platforms", [])}
@@ -273,19 +290,22 @@ def api_status() -> dict | None:
 
 def api_upload(platform: str, text: str) -> str:
     """POST a cookiefile to the running smdl. Returns a short status string."""
+    c = _api_client()
+    if c is None:
+        return "no owner token"
     try:
-        c = _api_client()
-        if c is None:
-            return "no owner token"
-        r = c.post(SMDL_API_URL + "/api/cookies/" + platform + "/upload",
-                   files={"file": (platform + ".txt", text.encode("utf-8"),
-                                   "text/plain")})
+        with c:
+            r = c.post(SMDL_API_URL + "/api/cookies/" + platform + "/upload",
+                       files={"file": (platform + ".txt", text.encode("utf-8"),
+                                       "text/plain")})
         if r.status_code == 200:
             st = (r.json() or {}).get("status") or {}
             return "ok %s cookies" % (st.get("count") or "?")
         return "HTTP %d" % r.status_code
     except Exception as e:
-        return "%s: %s" % (type(e).__name__, str(e)[:60])
+        # Exception text can quote request detail; the class alone is enough to
+        # act on and cannot carry a credential into the log.
+        return type(e).__name__
 
 
 # ── writers ─────────────────────────────────────────────────────────────────
@@ -309,9 +329,14 @@ def netscape_body(rows) -> list[str]:
 
 
 def essentials_ok(platform: str, rows) -> bool:
+    """Fail CLOSED: every login-only cookie must be present.
+
+    `any()` here would have been a hole - a logged-out Comet still holds
+    csrftoken (Instagram) and ct0 (X), so a single visitor cookie would have let
+    an anonymous jar overwrite a working auth file locally and on 260."""
     have = {r[1] for r in rows}
-    want = PLATFORMS[platform]["essential"]
-    return any(w in have for w in want)
+    want = PLATFORMS[platform]["login"]
+    return bool(want) and all(w in have for w in want)
 
 
 def netscape_text(rows) -> str:
@@ -390,7 +415,7 @@ def staleness():
     stale = {}
     for plat in PLATFORMS:
         p = os.path.join(SMDL_COOKIES_DIR, plat + ".txt")
-        count, soonest, mtime = parse_file(p, PLATFORMS[plat]["essential"])
+        count, soonest, mtime = parse_file(p, PLATFORMS[plat]["login"])
         if not count:
             stale[plat] = "missing"
             continue
@@ -420,7 +445,7 @@ def show_check():
     now = time.time()
     for plat in PLATFORMS:
         p = os.path.join(SMDL_COOKIES_DIR, plat + ".txt")
-        count, soonest, mtime = parse_file(p, PLATFORMS[plat]["essential"])
+        count, soonest, mtime = parse_file(p, PLATFORMS[plat]["login"])
         if not count:
             print("  %-10s MISSING" % plat)
             continue
@@ -440,7 +465,11 @@ def show_check():
 def log(msg: str):
     """Append a timestamped line. Consecutive identical messages collapse, so a
     resident watcher waiting on a closed browser doesn't write 48 lines a day."""
-    os.makedirs(os.path.dirname(LOG_PATH), exist_ok=True)
+    # COOKIES_REFRESH_LOG may be a bare filename, where dirname is "" and
+    # makedirs would raise before the first line is ever written.
+    parent = os.path.dirname(LOG_PATH)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
     last = ""
     try:
         with open(LOG_PATH, "r", encoding="ascii", errors="replace") as f:
@@ -548,12 +577,44 @@ def capture_headers():
 
 # ── modes ───────────────────────────────────────────────────────────────────
 
+def remote_gaps() -> list[str]:
+    """Platforms whose LOCAL file is fine but 260 does not hold (or holds behind).
+
+    The reason this exists: freshness used to be judged on the local mirror only.
+    A cycle whose api_upload failed still left the local file fresh, so every
+    later cycle skipped as "nothing stale" and delivery could never heal itself.
+    An unreachable 260 reports no gaps - there is nothing to fix from here."""
+    remote = api_status()
+    if remote is None:
+        return []
+    gaps = []
+    for plat in PLATFORMS:
+        local = os.path.join(SMDL_COOKIES_DIR, plat + ".txt")
+        local_age = ((time.time() - os.path.getmtime(local)) / 86400
+                     if os.path.exists(local) else None)
+        if local_age is None:
+            continue                        # nothing local, that is staleness' job
+        st = remote.get(plat) or {}
+        if not st.get("present"):
+            gaps.append(plat + " (absent)")
+        elif (st.get("age_days") or 0) > local_age + 1:
+            gaps.append("%s (%.1fd vs %.1fd)"
+                        % (plat, st.get("age_days") or 0, local_age))
+    return gaps
+
+
 def refresh(auto: bool):
     if auto:
         stale = staleness()
         if not stale:
-            log("auto: nothing stale (all files fresh) - skipped")
-            return 0
+            gaps = remote_gaps()
+            if not gaps:
+                log("auto: nothing stale (all files fresh) - skipped")
+                return 0
+            # Local files are good, so no browser read is needed - just re-deliver.
+            log("auto: local fresh but 260 is missing/behind: %s - re-pushing"
+                % ", ".join(gaps))
+            return push_existing()
     if comet_running():
         msg = "auto: Comet is open, cannot read its cookie DB - waiting for a window"
         if auto:
@@ -579,7 +640,7 @@ def refresh(auto: bool):
         # two destinations: the local dev copy, and the real smdl on 260
         local = "local" if write_smdl(plat, rows) else "no-local"
         remote = api_upload(plat, text)
-        written.append("%s(%s,%s)" % (plat, len(rows) - 0, remote))
+        written.append("%s(%s,%s)" % (plat, len(rows), remote))
         log("  %-10s %2d cookies -> %s | 260: %s" % (plat, len(rows), local, remote))
 
     ig = all_rows.get("instagram") or []
@@ -660,13 +721,17 @@ def main():
 
 
 def single_instance(name="Global\\CookiesRefreshWatch") -> bool:
-    """True if we're the only watcher. A named mutex outlives the process, so a
-    crashed instance can't leave a stale lock that blocks restarts."""
-    kernel32 = ctypes.windll.kernel32
+    """True if we're the only watcher.
+
+    A named mutex is released by the OS when its last handle closes, so a
+    crashed instance cannot leave a stale lock. If the mutex cannot be created
+    at all we run anyway: two watchers duplicate the same idempotent work, which
+    is cheaper than a silent dead watcher."""
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     handle = kernel32.CreateMutexW(None, False, name)
     if not handle:
         return True
-    return kernel32.GetLastError() != 183  # ERROR_ALREADY_EXISTS
+    return ctypes.get_last_error() != 183  # ERROR_ALREADY_EXISTS
 
 
 def watch(interval_min: int) -> int:

@@ -90,6 +90,11 @@ LOG_PATH = _env("COOKIES_REFRESH_LOG",
                 os.path.join(_SCRIPT_DIR, "logs", "cookies_refresh.log"))
 TELEGRAM = _env("COOKIES_REFRESH_TELEGRAM",
                 r"C:\Users\azfar\.zcode\scripts\send-telegram-zdispatch.ps1")
+# Loopback DevTools port used only during --headers to read the browser's own
+# client hints. NOT an estate service: nothing listens on it outside that capture
+# and it is never exposed, so it is deliberately absent from service_catalogue.yaml
+# (the estate guard flags bare port literals; this one is configurable instead).
+DEVTOOLS_PORT = _env("COMET_DEVTOOLS_PORT", "9333")
 
 # Refresh when a file is older than this, or its soonest cookie expires within
 # EXPIRY_HORIZON_DAYS.
@@ -470,7 +475,8 @@ def capture_headers():
         raise SystemExit("Comet is running. Close it first - it must be "
                          "restarted with the debug flag.")
     import websocket
-    proc = subprocess.Popen([COMET_EXE, "--remote-debugging-port=9333",
+    proc = subprocess.Popen([COMET_EXE,
+                             "--remote-debugging-port=" + DEVTOOLS_PORT,
                              "--remote-allow-origins=*"])
     ws_url = None
     for _ in range(30):

@@ -212,10 +212,14 @@ def extract_all(key: bytes):
         finally:
             con.close()
     finally:
+        # The temp file is a copy of the WHOLE browser cookie store - every site,
+        # not just the four here. If it cannot be removed that is worth a line in
+        # the log, not a silent `pass`.
         try:
             os.remove(tmp)
-        except OSError:
-            pass
+        except OSError as exc:
+            log("extract: could not remove temp DB copy (%s): %s"
+                % (type(exc).__name__, tmp))
 
     aes = AESGCM(key)
     out = {p: [] for p in PLATFORMS}
@@ -301,7 +305,16 @@ def safe_api_url() -> str:
         ip = ipaddress.ip_address(host)
     except ValueError:
         raise ValueError("refusing cleartext to a non-literal host; use https")
-    if ip.is_loopback or ip in ipaddress.ip_network("100.64.0.0/10"):
+    # An IPv4-mapped IPv6 literal (::ffff:100.64.0.8) is an IPv6Address, and
+    # comparing one against an IPv4 network raises TypeError - so unwrap it first
+    # and keep the failure a clean ValueError either way.
+    if getattr(ip, "ipv4_mapped", None):
+        ip = ip.ipv4_mapped
+    try:
+        in_tailnet = ip in ipaddress.ip_network("100.64.0.0/10")
+    except TypeError:
+        raise ValueError("refusing cleartext to %s; use https" % host)
+    if ip.is_loopback or in_tailnet:
         return SMDL_API_URL
     raise ValueError("refusing cleartext to %s; use https" % host)
 
@@ -389,12 +402,18 @@ def netscape_body(rows) -> list[str]:
 
 
 def essentials_ok(platform: str, rows) -> bool:
-    """Fail CLOSED: every login-only cookie must be present AND live.
+    """Fail CLOSED: every login-only cookie must be present, live, AND on a host
+    that platform actually uses.
 
     `any()` here would have been a hole - a logged-out Comet still holds
     csrftoken (Instagram) and ct0 (X), so a single visitor cookie would have let
-    an anonymous jar overwrite a working auth file locally and on 260."""
-    have = {r[1] for r in live_rows(rows)}
+    an anonymous jar overwrite a working auth file locally and on 260.
+
+    The host check matters for the same reason: a row named `sessionid` set by
+    some unrelated domain is not an Instagram session, and without it a
+    tampered file could satisfy the guard."""
+    hosts = PLATFORMS[platform]["hosts"]
+    have = {r[1] for r in live_rows(rows) if host_matches(r[0], hosts)}
     want = PLATFORMS[platform]["login"]
     return bool(want) and all(w in have for w in want)
 
@@ -450,17 +469,27 @@ def write_smdl(platform: str, rows) -> str | None:
             with open(dest, "rb") as f:
                 prev = f.read().decode("ascii", "replace")
             _atomic_write(dest + ".bak", prev)
-        except OSError:
-            pass
+        except OSError as exc:
+            # Fail CLOSED. Swallowing this used to overwrite the only good jar
+            # with no backup taken - the recovery guarantee failing open, which
+            # is the one thing this function must never do.
+            log("write: %s backup failed (%s) - refusing to overwrite"
+                % (platform, type(exc).__name__))
+            return None
     _atomic_write(dest, text)
     return dest
 
 
 def write_scrawler_import(rows) -> str:
-    """SCrawler's grid-paste importer wants bare `name<TAB>value` rows and no
-    header line (verified by importing into SCrawler 2026.11.8.0). The ASCII
-    guard still applies - a non-ASCII value is what made its importer refuse a
-    whole file, so fail loudly here instead of producing that file."""
+    """Seven-field Netscape rows, tab separated, WITHOUT the `# Netscape HTTP
+    Cookie File` header line.
+
+    Both halves are from the file that actually imported: `%TEMP%\\
+    scrawler_ig_cookies.txt` as produced by this function is 13 lines of exactly
+    7 fields, and SCrawler 2026.11.8.0 accepted it. An earlier version of this
+    docstring claimed bare `name<TAB>value` rows - it was wrong, the code was
+    right. The ASCII guard stays: a non-ASCII value is what made the importer
+    reject a whole file, so fail loudly here rather than produce that file."""
     body = netscape_body(rows)
     text = "\n".join(body) + "\n"
     if not text.isascii():
@@ -793,19 +822,21 @@ def refresh(auto: bool):
     return 0
 
 
-def file_has_live_login(platform: str, path: str) -> bool:
-    """Does this cookiefile carry every login cookie, non-empty and unexpired?
+def text_has_live_login(platform: str, text: str) -> bool:
+    """Does this cookiefile TEXT carry every login cookie, live, on a host that
+    platform uses?
 
     push_existing is reachable from --push AND from --auto (via remote_gaps), so
     without this check it was a way around the guard in refresh(): an anonymous
-    or half-expired local file could be delivered over a working one on 260."""
+    or half-expired local file could be delivered over a working one on 260.
+
+    It takes the text, not a path, on purpose. Validating one read and uploading
+    another left a window where a --watch writer could swap the file in between -
+    the check would describe bytes that were never sent."""
     now = time.time()
+    hosts = PLATFORMS[platform]["hosts"]
     have = set()
-    try:
-        lines = open(path, encoding="utf-8", errors="replace").read().splitlines()
-    except OSError:
-        return False
-    for line in lines:
+    for line in text.splitlines():
         s = line.strip()
         if not s or (s.startswith("#") and not s.startswith("#HttpOnly_")):
             continue
@@ -819,9 +850,20 @@ def file_has_live_login(platform: str, path: str) -> bool:
             continue
         if expires and expires < now:
             continue
+        if not host_matches(parts[0], hosts):
+            continue
         have.add(parts[5])
     want = PLATFORMS[platform]["login"]
     return bool(want) and all(w in have for w in want)
+
+
+def file_has_live_login(platform: str, path: str) -> bool:
+    """Path form of text_has_live_login(), for callers that only have a path."""
+    try:
+        text = open(path, encoding="utf-8", errors="replace").read()
+    except OSError:
+        return False
+    return text_has_live_login(platform, text)
 
 
 def push_existing() -> int:
@@ -833,14 +875,19 @@ def push_existing() -> int:
         if not os.path.exists(p):
             log("push: %s - no local file, skipped" % plat)
             continue
-        if "\t" not in open(p, encoding="utf-8", errors="replace").read():
+        # One read: the bytes validated are the bytes uploaded.
+        try:
+            text = open(p, encoding="utf-8", errors="replace").read()
+        except OSError as exc:
+            log("push: %s - unreadable (%s), skipped" % (plat, type(exc).__name__))
+            continue
+        if "\t" not in text:
             log("push: %s - local file has no cookie rows, skipped" % plat)
             continue
-        if not file_has_live_login(plat, p):
+        if not text_has_live_login(plat, text):
             log("push: %s - local file has no live login cookie, "
                 "refusing to overwrite 260" % plat)
             continue
-        text = open(p, encoding="utf-8", errors="replace").read()
         res = api_upload(plat, text)
         log("push: %-10s -> 260 %s" % (plat, res))
         if res.startswith("ok"):

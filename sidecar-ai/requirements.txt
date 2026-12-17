@@ -12,3 +12,5 @@ faster-whisper==1.2.1
 # + sqlite-vec for the vector index. Both CPU, so search never touches the GPU.
 fastembed==0.8.0
 sqlite-vec==0.1.9
+# /transcribe/upload (multipart) needs this at route-declaration time.
+python-multipart==0.0.20

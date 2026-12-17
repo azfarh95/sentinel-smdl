@@ -14,9 +14,10 @@ from __future__ import annotations
 
 import logging
 import os
+import tempfile
 from concurrent.futures import ThreadPoolExecutor
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 
@@ -65,6 +66,14 @@ def _transcribe_cached(real: str, key: str, model_size: str,
         cached = store.get_transcript(key, mtime, size)
         if cached:
             return cached
+    out = _transcribe_file(real, model_size, language)
+    store.put_transcript(key, mtime, size, out)
+    return out
+
+
+def _transcribe_file(real: str, model_size: str, language: str | None) -> dict:
+    """Transcribe one file and shape the result dict. No cache read or write.
+    BLOCKING (CPU)."""
     eng = engine.resolve("auto")
     result = eng.transcribe(real, model_size=model_size, language=language)
 
@@ -94,7 +103,6 @@ def _transcribe_cached(real: str, key: str, model_size: str,
         "engine": result.engine, "model": result.model,
         "cached": False,
     }
-    store.put_transcript(key, mtime, size, out)
     return out
 
 
@@ -240,6 +248,46 @@ async def transcribe(req: TranscribeRequest):
         raise HTTPException(500, f"transcription failed: {e}")
     return {"ok": True, "path": req.path, "segment_count": len(out.get("segments", [])), **out}
 
+
+# Voice-note upload: the bridge (Dove) sends the bytes, so no shared folder is needed.
+UPLOAD_MAX_BYTES = int(os.environ.get("MEDIA_AI_UPLOAD_MAX_BYTES", str(10 * 1024 * 1024)))
+UPLOAD_EXTS = {".webm", ".ogg", ".mp4", ".wav"}
+# Scratch dir is deliberately NOT under the downloads root, so /transcribe path
+# resolution can never reach an upload.
+UPLOAD_TMP_DIR = os.environ.get("MEDIA_AI_UPLOAD_TMP_DIR") or tempfile.gettempdir()
+
+
+@app.post("/transcribe/upload")
+async def transcribe_upload(audio: UploadFile = File(...),
+                            model: str | None = Form(None),
+                            language: str | None = Form(None),
+                            engine: str = Form("auto")):  # noqa: ARG001 (auto only, as /transcribe)
+    ext = os.path.splitext(audio.filename or "")[1].lower()
+    if ext not in UPLOAD_EXTS:
+        raise HTTPException(415, f"unsupported audio type {ext or '(none)'}; allowed: "
+                                 + ", ".join(sorted(UPLOAD_EXTS)))
+    data = await audio.read(UPLOAD_MAX_BYTES + 1)
+    if len(data) > UPLOAD_MAX_BYTES:
+        raise HTTPException(413, f"audio larger than {UPLOAD_MAX_BYTES} bytes")
+    if not data:
+        raise HTTPException(400, "empty audio")
+    model_size = (model or config.MODEL).strip()
+    os.makedirs(UPLOAD_TMP_DIR, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(suffix=ext, dir=UPLOAD_TMP_DIR)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        logger.info("transcribe upload bytes=%d model=%s", len(data), model_size)
+        out = await run_in_threadpool(_transcribe_file, tmp, model_size, language)
+    except Exception as e:  # noqa: BLE001
+        logger.exception("transcribe upload failed")
+        raise HTTPException(500, f"transcription failed: {e}")
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+    return {"ok": True, "segment_count": len(out.get("segments", [])), **out}
 
 @app.get("/transcript")
 async def transcript_endpoint(path: str, fresh: bool = False):

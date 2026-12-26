@@ -76,11 +76,11 @@ SCRAWLER_SETTINGS = _env("SCRAWLER_SETTINGS",
                          r"D:\SCrawler_2026.11.8.0_x64\Settings")
 # Local mirror of smdl's /cookies (dev container only; optional).
 SMDL_COOKIES_DIR = _env("SMDL_COOKIES_DIR", r"G:\YT-DLP\cookies")
-# The REAL smdl runs on Lenovo 260 (desktop-260). This box's G: is a local disk,
-# so a local write only feeds the dev container. Production delivery is the
-# app's own cookie API, authenticated with the owner token from .env.smdl.
-# OWNER_AUTH_TOKEN is shared between boxes - verified 2026-12-04.
-SMDL_API_URL = _env("SMDL_API_URL", "http://100.64.0.8:8096").rstrip("/")
+# The REAL smdl runs on Dell 5080 (moved from Lenovo-260, Wave 6, 2026-12-22).
+# This box's G: is a local disk, so a local write only feeds the dev container.
+# Production delivery is the app's own cookie API, authenticated with the owner
+# token from .env.smdl. OWNER_AUTH_TOKEN is shared between boxes - verified 2026-12-04.
+SMDL_API_URL = _env("SMDL_API_URL", "http://100.64.0.10:8096").rstrip("/")
 SMDL_ENV_FILE = _env("SMDL_ENV_FILE",
                      r"C:\Users\azfar\metamcp-local\.env.smdl")
 IMPORT_FILE = _env("SCR_IMPORT_FILE",

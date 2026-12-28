@@ -1,6 +1,7 @@
 """SM-DL service — FastAPI health endpoint + Telegram bot lifecycle."""
 
 import asyncio
+import ipaddress
 import logging
 from contextlib import asynccontextmanager
 
@@ -427,15 +428,33 @@ def _swap_share_secret(v: str) -> None:
 _renv.register_hot_swap("SMDL_SHARE_SECRET", _swap_share_secret)
 
 
+_PRIVATE_V4_NETWORKS = tuple(
+    ipaddress.ip_network(net)
+    for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
+)
+
+
+def _is_private_gateway(host: str) -> bool:
+    """Accept loopback or any RFC 1918 IPv4 address. Everything else is
+    refused; the INTERNAL_RELOAD_TOKEN check below is the real auth gate."""
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if addr.is_loopback:
+        return True
+    return addr.version == 4 and any(addr in net for net in _PRIVATE_V4_NETWORKS)
+
+
 @app.post("/internal/reload-env")
 async def internal_reload_env(request: _Request):
     host = request.client.host if request.client else ""
-    # In a container, loopback may show as the container's IP (gateway). Accept
-    # the standard loopback aliases AND the docker bridge gateway range.
-    # Watchdog reaches us via host.docker.internal which Docker maps to the
-    # gateway 172.17.0.1 (or similar) — request.client.host then shows the
-    # gateway. The token gate is the real auth boundary.
-    if host not in ("127.0.0.1", "::1", "localhost") and not host.startswith("172."):
+    # Docker Desktop NATs outside callers to the gateway of the container's
+    # own network, so request.client.host is that gateway. Depending on the
+    # network's subnet it can be any RFC 1918 address (10/8, 172.16/12 or
+    # 192.168/16), not just 172.17.0.1. Accept those plus loopback; the
+    # INTERNAL_RELOAD_TOKEN check below is the real auth boundary.
+    if not _is_private_gateway(host):
         raise _StarletteHTTPException(403, f"internal endpoint: loopback only (got {host})")
     expected = _os.environ.get("INTERNAL_RELOAD_TOKEN", "")
     presented = request.headers.get("x-internal-reload-token", "")

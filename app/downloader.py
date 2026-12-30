@@ -10,7 +10,7 @@ from pathlib import Path
 import yt_dlp
 from telegram import InputMediaPhoto
 
-from . import database as db
+from . import database as db, ig_embed
 from .config import DEFAULT_QUALITY, DELETE_AFTER_SEND, MAX_CONCURRENT, TEMP_TTL_HOURS
 
 logger = logging.getLogger(__name__)
@@ -40,7 +40,8 @@ _AUDIO_EXTS = {".mp3", ".m4a", ".ogg", ".flac", ".wav"}
 # stable across yt-dlp releases: Instagram's changed from "No video formats
 # found" to "There is no video in this post" between 2026.3.17 and 2026.7.4,
 # silently breaking this exact fallback check. Match on all known phrasings.
-_NO_VIDEO_PHRASES = ("No video formats found", "There is no video in this post")
+_NO_VIDEO_PHRASES = ("No video formats found", "There is no video in this post",
+                     "No video could be found in this tweet")
 
 _SITE_COOKIE_MAP = {
     "tiktok.com":    "tiktok",
@@ -131,8 +132,29 @@ async def identify_post(url: str) -> dict:
     from . import camoufox_ig
     if camoufox_ig.handles(url):
         return await camoufox_ig.identify_via_camoufox(url)
-    loop = asyncio.get_running_loop()
+    # Public posts need no login: a cookie is only the second try (owner 2026-12-30).
+    info = await _identify_once(url, None)
+    if not info.get("error"):
+        return info
+    if ig_embed.shortcode(url):
+        try:
+            post = await asyncio.get_running_loop().run_in_executor(None, ig_embed.look_up, url)
+            n = len(post["items"])
+            if post["sure"]:
+                return {"platform": "Instagram", "uploader": post["uploader"], "uploader_id": None,
+                        "media_type": "carousel" if n > 1 else "photo", "count": n,
+                        "is_private": False, "title": None}
+        except Exception as exc:
+            logger.info("instagram embed lookup failed: %s", exc)
     cookiepath = _resolve_cookies(url)
+    if cookiepath:
+        logger.info("no-login lookup failed, trying the stored login: %s", info["error"][:120])
+        return await _identify_once(url, cookiepath)
+    return info
+
+
+async def _identify_once(url: str, cookiepath: str | None) -> dict:
+    loop = asyncio.get_running_loop()
     opts: dict = {"quiet": True, "no_warnings": True}
     if cookiepath:
         opts["cookiefile"] = cookiepath
@@ -151,7 +173,9 @@ async def identify_post(url: str) -> dict:
         info = await loop.run_in_executor(None, _run)
     except yt_dlp.utils.DownloadError as e:
         msg = str(e)
-        if any(p in msg for p in _NO_VIDEO_PHRASES):
+        # yt-dlp has no extractor for TikTok photo posts; gallery-dl does.
+        tiktok_photo = "tiktok.com/" in url.lower() and "/photo/" in url
+        if tiktok_photo or any(p in msg for p in _NO_VIDEO_PHRASES):
             return {
                 "platform": _platform_from_url(url),
                 "uploader": None, "uploader_id": None,
@@ -210,6 +234,13 @@ def _gallery_dl_run(base_dir: str, url: str, cookiepath: str | None) -> list[str
     return all_files
 
 
+def _photos(base_dir: str, url: str, cookiepath: str | None) -> list[str]:
+    """Photo or album. gallery-dl needs a login for Instagram, the public embed page does not."""
+    if not cookiepath and ig_embed.shortcode(url):
+        return ig_embed.download(url, base_dir)
+    return _gallery_dl_run(base_dir, url, cookiepath)
+
+
 async def download(
     url: str,
     media_type: str | None = None,
@@ -230,8 +261,6 @@ async def download(
             return {"files": cached["files"], "cached": True}
 
     async with _get_semaphore():
-        loop = asyncio.get_running_loop()
-        cookiepath = _resolve_cookies(url)
         out_dir = TEMP_DIR if temp else DOWNLOADS_DIR
         if temp and subdir:
             # Per-user temp subdir → enables the per-user storage budget and
@@ -255,95 +284,108 @@ async def download(
                                        _platform_from_url(url), uploader)
             return res
 
-        try:
-            if media_type in ("photo", "carousel"):
-                all_files = await loop.run_in_executor(
-                    None, _gallery_dl_run, out_dir, url, cookiepath
-                )
+        # Public posts need no login: a cookie is only the second try (owner 2026-12-30).
+        result = await _download_once(url, media_type, temp, quality, out_dir, None)
+        cookiepath = _resolve_cookies(url) if result.get("error") else None
+        if cookiepath:
+            logger.info("no-login download failed, trying the stored login: %s", result["error"][:120])
+            result = await _download_once(url, media_type, temp, quality, out_dir, cookiepath)
+        return result
+
+
+async def _download_once(url: str, media_type: str | None, temp: bool, quality: str | None,
+                         out_dir: str, cookiepath: str | None) -> dict:
+    """One attempt, with a login when `cookiepath` is given."""
+    loop = asyncio.get_running_loop()
+    try:
+        if media_type in ("photo", "carousel"):
+            all_files = await loop.run_in_executor(
+                None, _photos, out_dir, url, cookiepath
+            )
+        else:
+            effective_quality = quality or DEFAULT_QUALITY
+            merge_fmt = "mp4"
+            fmt_str   = _quality_to_format(effective_quality)
+
+            if temp:
+                outtmpl = f"{out_dir}/%(title).80s.%(ext)s"
             else:
-                effective_quality = quality or DEFAULT_QUALITY
-                merge_fmt = "mp4"
-                fmt_str   = _quality_to_format(effective_quality)
-
-                if temp:
-                    outtmpl = f"{out_dir}/%(title).80s.%(ext)s"
-                else:
-                    # #34 — user-editable path template. Translates
-                    # {service}/{platform}/{uploader}/{title}.{ext} to
-                    # yt-dlp's %(...)s syntax. Falls back to the original
-                    # historical layout if compile fails or template is
-                    # blank.
-                    from .miniapp import compile_path_template, _cfg_get
-                    try:
-                        tpl = _cfg_get("download_path_template") or ""
-                        compiled = compile_path_template(tpl, service="ytdlp")
-                    except Exception:
-                        compiled = "%(extractor)s/%(uploader,uploader_id)s/%(title).80s.%(ext)s"
-                    outtmpl = f"{out_dir}/{compiled}"
-
-                final: dict = {"path": None, "prepared": None}
-
-                def hook(d):
-                    if d["status"] == "finished" and not final["path"]:
-                        final["path"] = d.get("filename")
-
-                ydl_opts = {
-                    "format":               fmt_str,
-                    "outtmpl":              outtmpl,
-                    "merge_output_format":  merge_fmt,
-                    "quiet":                True,
-                    "no_warnings":          True,
-                    "progress_hooks":       [hook],
-                    "postprocessors":       [{"key": "FFmpegMetadata"}],
-                }
-                if cookiepath:
-                    ydl_opts["cookiefile"] = cookiepath
-                proxy = _resolve_proxy(url)
-                if proxy:
-                    ydl_opts["proxy"] = proxy
-
-                def _run():
-                    try:
-                        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                            info = ydl.extract_info(url, download=True)
-                            final["prepared"] = ydl.prepare_filename(info)
-                            if not final["path"]:
-                                final["path"] = final["prepared"]
-                    except yt_dlp.utils.DownloadError as e:
-                        if not any(p in str(e) for p in _NO_VIDEO_PHRASES):
-                            raise
-                        raise _GalleryDLFallback()
-
+                # #34 — user-editable path template. Translates
+                # {service}/{platform}/{uploader}/{title}.{ext} to
+                # yt-dlp's %(...)s syntax. Falls back to the original
+                # historical layout if compile fails or template is
+                # blank.
+                from .miniapp import compile_path_template, _cfg_get
                 try:
-                    await loop.run_in_executor(None, _run)
-                except _GalleryDLFallback:
-                    all_files = await loop.run_in_executor(
-                        None, _gallery_dl_run, out_dir, url, cookiepath
-                    )
-                    if not temp:
-                        uploader = Path(all_files[0]).parent.name
-                        await db.set_url_cache(url, all_files, _platform_from_url(url), uploader)
-                    return {"files": all_files, "cached": False}
+                    tpl = _cfg_get("download_path_template") or ""
+                    compiled = compile_path_template(tpl, service="ytdlp")
+                except Exception:
+                    compiled = "%(extractor)s/%(uploader,uploader_id)s/%(title).80s.%(ext)s"
+                outtmpl = f"{out_dir}/{compiled}"
 
-                raw = Path(final["path"] or "")
-                clean_stem = re.sub(r"\.f\d+$", "", raw.stem)
-                merged = raw.parent / f"{clean_stem}.{merge_fmt}"
-                if merged.exists():
-                    filepath = str(merged)
-                else:
-                    prepared = Path(final.get("prepared") or "")
-                    filepath = str(prepared) if prepared.exists() else str(raw)
+            final: dict = {"path": None, "prepared": None}
 
-                all_files = [filepath]
+            def hook(d):
+                if d["status"] == "finished" and not final["path"]:
+                    final["path"] = d.get("filename")
 
-            if not temp:
-                uploader = Path(all_files[0]).parent.name if all_files else None
-                await db.set_url_cache(url, all_files, _platform_from_url(url), uploader)
+            ydl_opts = {
+                "format":               fmt_str,
+                "outtmpl":              outtmpl,
+                "merge_output_format":  merge_fmt,
+                "quiet":                True,
+                "no_warnings":          True,
+                "progress_hooks":       [hook],
+                "postprocessors":       [{"key": "FFmpegMetadata"}],
+            }
+            if cookiepath:
+                ydl_opts["cookiefile"] = cookiepath
+            proxy = _resolve_proxy(url)
+            if proxy:
+                ydl_opts["proxy"] = proxy
 
-            return {"files": all_files, "cached": False}
+            def _run():
+                try:
+                    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                        info = ydl.extract_info(url, download=True)
+                        final["prepared"] = ydl.prepare_filename(info)
+                        if not final["path"]:
+                            final["path"] = final["prepared"]
+                except yt_dlp.utils.DownloadError as e:
+                    if not any(p in str(e) for p in _NO_VIDEO_PHRASES):
+                        raise
+                    raise _GalleryDLFallback()
 
-        except Exception as exc:
-            return {"error": str(exc)[:500]}
+            try:
+                await loop.run_in_executor(None, _run)
+            except _GalleryDLFallback:
+                all_files = await loop.run_in_executor(
+                    None, _photos, out_dir, url, cookiepath
+                )
+                if not temp:
+                    uploader = Path(all_files[0]).parent.name
+                    await db.set_url_cache(url, all_files, _platform_from_url(url), uploader)
+                return {"files": all_files, "cached": False}
+
+            raw = Path(final["path"] or "")
+            clean_stem = re.sub(r"\.f\d+$", "", raw.stem)
+            merged = raw.parent / f"{clean_stem}.{merge_fmt}"
+            if merged.exists():
+                filepath = str(merged)
+            else:
+                prepared = Path(final.get("prepared") or "")
+                filepath = str(prepared) if prepared.exists() else str(raw)
+
+            all_files = [filepath]
+
+        if not temp:
+            uploader = Path(all_files[0]).parent.name if all_files else None
+            await db.set_url_cache(url, all_files, _platform_from_url(url), uploader)
+
+        return {"files": all_files, "cached": False}
+
+    except Exception as exc:
+        return {"error": str(exc)[:500]}
 
 
 async def send_file(bot, chat_id: int, filepath: str, caption: str | None = None) -> dict:

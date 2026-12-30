@@ -33,7 +33,8 @@ File size determines the path automatically:
 - **Graceful bot startup** — invalid `SMDL_BOT_TOKEN` keeps `/health` reachable so the operator can curl, check logs, and fix without container crashloop
 - **Adaptive site support** — any URL with a yt-dlp extractor works; 3 consecutive "no extractor" failures triggers a friendly "site not supported" message
 - **SQLite URL cache** — repeat downloads served from cache (`/clear_cache` to wipe)
-- **Per-platform cookies** in `/cookies/<site>.txt` for sub-only / age-gated content
+- **No login needed for public posts**: every link is tried without cookies first; Instagram photos come from the public embed page
+- **Optional per-platform cookies** in `/cookies/<site>.txt`, used only when that fails (private / sub-only / age-gated)
 
 ---
 

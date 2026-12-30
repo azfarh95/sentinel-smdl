@@ -104,6 +104,20 @@ class PhotoPostTests(TestCase):
                 self.assertEqual(info.get("media_type"), "photo")
 
 
+class GalleryDlFilesTests(TestCase):
+    def test_only_its_own_files_are_returned(self):
+        with TemporaryDirectory() as tmp:
+            new, old = Path(tmp, "new.jpg"), Path(tmp, "old.jpg")
+
+            def run(*_args, **_kwargs):
+                for f in (new, old, Path(tmp, "from-another-download.jpg")):
+                    f.touch()
+                return SimpleNamespace(stdout=f"{new}\n# {old}\n", stderr="")
+
+            with patch.object(downloader.subprocess, "run", run):
+                self.assertEqual(downloader._gallery_dl_run(tmp, "u", None), [str(new), str(old)])
+
+
 class InstagramEmbedTests(TestCase):
     def test_shortcode(self):
         for url in (IG, "https://instagram.com/reel/AbC_1-x", "https://www.instagram.com/some.user/p/AbC_1-x/?x=1"):

@@ -219,15 +219,14 @@ class _GalleryDLFallback(Exception):
 
 def _gallery_dl_run(base_dir: str, url: str, cookiepath: str | None) -> list[str]:
     Path(base_dir).mkdir(parents=True, exist_ok=True)
-    existing = {str(f) for f in Path(base_dir).rglob("*") if f.is_file()}
     cmd = ["gallery-dl", "-d", base_dir, url]
     if cookiepath:
         cmd += ["--cookies", cookiepath]
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
-    all_files = sorted([
-        str(f) for f in Path(base_dir).rglob("*")
-        if f.is_file() and not f.name.startswith(".") and str(f) not in existing
-    ])
+    # gallery-dl prints one path per file, "# <path>" when it was already there. Listing the folder
+    # instead would also pick up files of other downloads running at the same moment.
+    paths = [line.strip().removeprefix("# ") for line in proc.stdout.splitlines()]
+    all_files = sorted({p for p in paths if p and Path(p).is_file()})
     if not all_files:
         err = (proc.stderr or proc.stdout or "no files downloaded").strip()[:300]
         raise Exception(f"gallery-dl: {err}")
